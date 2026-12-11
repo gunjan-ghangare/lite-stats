@@ -1,0 +1,13 @@
+{
+  "name": "lite-stats",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "lint": "eslint extension.js prefs.js sampler.js parsers.js",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "eslint": "^9.39.1",
+    "globals": "^16.5.0"
+  }
+}

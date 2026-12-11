@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.lite-stats"
+          path="/org/gnome/shell/extensions/lite-stats/">
+    <key name="show-cpu" type="b">
+      <default>true</default>
+      <summary>Show CPU in the top bar</summary>
+      <description>Show aggregate processor use in the top bar.</description>
+    </key>
+    <key name="show-memory" type="b">
+      <default>true</default>
+      <summary>Show memory in the top bar</summary>
+      <description>Show used memory (MemTotal minus MemAvailable) in the top bar.</description>
+    </key>
+    <key name="show-network" type="b">
+      <default>true</default>
+      <summary>Show network in the top bar</summary>
+      <description>Show download and upload rate in the top bar.</description>
+    </key>
+    <key name="refresh-interval" type="i">
+      <default>2</default>
+      <range min="1" max="10"/>
+      <summary>Refresh interval</summary>
+      <description>Seconds between top-bar updates. Disk and temperature are slower.</description>
+    </key>
+    <key name="position" type="s">
+      <choices>
+        <choice value="left"/>
+        <choice value="center"/>
+        <choice value="right"/>
+      </choices>
+      <default>'right'</default>
+      <summary>Panel position</summary>
+      <description>Which top-bar box holds the indicator: left, center, or right.</description>
+    </key>
+  </schema>
+</schemalist>

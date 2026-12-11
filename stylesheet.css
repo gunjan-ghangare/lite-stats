@@ -1,0 +1,78 @@
+/* Compact top-bar cluster. Values are monospace and padded to a fixed
+   width in JS, so the indicator does not change width as numbers tick. */
+
+.lite-stats-bar {
+    spacing: 8px;
+}
+
+.lite-stats-metric {
+    spacing: 3px;
+}
+
+.lite-stats-key {
+    font-size: 0.8em;
+    font-weight: bold;
+}
+
+.lite-stats-value {
+    font-family: monospace;
+    font-size: 0.95em;
+    font-variant-numeric: tabular-nums;
+}
+
+.lite-stats-menu-item {
+    padding: 8px 12px 10px;
+}
+
+.lite-stats-menu {
+    spacing: 2px;
+    min-width: 280px;
+}
+
+.lite-stats-section {
+    font-weight: bold;
+    padding-top: 8px;
+    padding-bottom: 2px;
+}
+
+.lite-stats-row {
+    spacing: 8px;
+    min-height: 22px;
+}
+
+.lite-stats-core {
+    min-height: 18px;
+}
+
+.lite-stats-cores {
+    spacing: 1px;
+}
+
+.lite-stats-cores-many {
+    max-height: 168px;
+}
+
+.lite-stats-gap {
+    padding-top: 8px;
+}
+
+.lite-stats-track {
+    width: 72px;
+    height: 4px;
+    background-color: rgba(127, 127, 127, 0.35);
+    border-radius: 2px;
+}
+
+.lite-stats-fill {
+    height: 4px;
+    background-color: #1c71d8;
+    border-radius: 2px;
+}
+
+.lite-stats-fill-warn {
+    background-color: #e5a50a;
+}
+
+.lite-stats-fill-hot {
+    background-color: #e01b24;
+}
