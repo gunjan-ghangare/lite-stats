@@ -6,6 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "lite-stats.zip"
+# Runtime files only. README, tests, and packaging/dev config stay out of the zip.
 FILES = [
     "metadata.json",
     "extension.js",
@@ -13,7 +14,6 @@ FILES = [
     "parsers.js",
     "sampler.js",
     "stylesheet.css",
-    "README.md",
     "LICENSE",
     "schemas/org.gnome.shell.extensions.lite-stats.gschema.xml",
 ]
