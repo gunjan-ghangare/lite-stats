@@ -3,8 +3,6 @@
   "name": "Lite Stats",
   "description": "Lightweight CPU, memory, and network monitor for the top bar. Reads /proc directly and keeps a single update timer.",
   "shell-version": ["49", "50", "51"],
-  "url": "https://origin.cursor.com/git/gunjan-ghangare/tmp-31342e53ddeac355",
-  "settings-schema": "org.gnome.shell.extensions.lite-stats",
-  "version": 1,
-  "version-name": "1"
+  "url": "https://github.com/gunjan-ghangare/lite-stats",
+  "settings-schema": "org.gnome.shell.extensions.lite-stats"
 }
