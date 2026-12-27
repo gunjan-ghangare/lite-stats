@@ -10,6 +10,7 @@
 // both of which are gone.
 
 import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 
@@ -46,6 +47,12 @@ export default class LiteStatsExtension extends Extension {
         this._timeoutId = 0;
         this._idleId = 0;
         this._indicator = null;
+        this._fallback = null;
+        this._coreBox = null;
+        this._coreScroll = null;
+        this._tickBusy = false;
+        this._tickQueued = false;
+        this._tickForceSlow = false;
         this._readSettings();
         this._buildIndicator();
 
@@ -61,15 +68,27 @@ export default class LiteStatsExtension extends Extension {
     }
 
     disable() {
-        this._removeSource('_timeoutId');
-        this._removeSource('_idleId');
+        if (this._timeoutId) {
+            GLib.Source.remove(this._timeoutId);
+            this._timeoutId = 0;
+        }
+        if (this._idleId) {
+            GLib.Source.remove(this._idleId);
+            this._idleId = 0;
+        }
         if (this._settings && this._settingsId) {
             this._settings.disconnect(this._settingsId);
             this._settingsId = 0;
         }
         this._settings = null;
+        if (this._sampler) {
+            this._sampler.destroy();
+            this._sampler = null;
+        }
+        this._tickBusy = false;
+        this._tickQueued = false;
+        this._tickForceSlow = false;
         this._destroyIndicator();
-        this._sampler = null;
         this._lastSlowUs = 0;
     }
 
@@ -106,19 +125,15 @@ export default class LiteStatsExtension extends Extension {
     }
 
     _restartTimeout() {
-        this._removeSource('_timeoutId');
+        if (this._timeoutId) {
+            GLib.Source.remove(this._timeoutId);
+            this._timeoutId = 0;
+        }
         const seconds = this._interval;
         this._timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, () => {
             this._tick(false);
             return GLib.SOURCE_CONTINUE;
         });
-    }
-
-    _removeSource(field) {
-        if (!this[field])
-            return;
-        GLib.source_remove(this[field]);
-        this[field] = 0;
     }
 
     _buildIndicator() {
@@ -164,11 +179,29 @@ export default class LiteStatsExtension extends Extension {
 
     _destroyIndicator() {
         this._menuOpen = false;
-        this._details = null;
         if (this._indicator && this._openId) {
             this._indicator.menu.disconnect(this._openId);
             this._openId = 0;
         }
+        // Destroy owned actors before the parent indicator so disable()
+        // tears down every widget created in enable() / _ensureMenu().
+        if (this._coreBox) {
+            this._coreBox.destroy();
+            this._coreBox = null;
+        }
+        if (this._coreScroll) {
+            this._coreScroll.destroy();
+            this._coreScroll = null;
+        }
+        if (this._details) {
+            this._details.coreBox = null;
+            this._details.coreScroll = null;
+        }
+        if (this._fallback) {
+            this._fallback.destroy();
+            this._fallback = null;
+        }
+        this._details = null;
         if (this._indicator) {
             this._indicator.destroy();
             this._indicator = null;
@@ -177,7 +210,6 @@ export default class LiteStatsExtension extends Extension {
         this._mem = null;
         this._down = null;
         this._up = null;
-        this._fallback = null;
     }
 
     _metric(key, placeholder) {
@@ -215,18 +247,62 @@ export default class LiteStatsExtension extends Extension {
     _tick(forceSlow) {
         if (!this._sampler || !this._indicator)
             return;
-        try {
-            if (this._showCpu || this._menuOpen)
-                this._paintCpu(this._sampler.readCpu());
-            if (this._showMem || this._menuOpen)
-                this._paintMem(this._sampler.readMem());
-            if (this._showNet || this._menuOpen)
-                this._paintNet(this._sampler.readNet());
-            if (this._menuOpen)
-                this._paintSlow(forceSlow);
-        } catch (e) {
-            console.error(`Lite Stats: ${e}`);
+        if (this._tickBusy) {
+            this._tickQueued = true;
+            this._tickForceSlow = this._tickForceSlow || forceSlow;
+            return;
         }
+        this._refresh(forceSlow);
+    }
+
+    async _refresh(forceSlow) {
+        const sampler = this._sampler;
+        if (!sampler || !this._indicator)
+            return;
+        this._tickBusy = true;
+        try {
+            do {
+                const force = forceSlow || this._tickForceSlow;
+                this._tickQueued = false;
+                this._tickForceSlow = false;
+                forceSlow = false;
+
+                const wantSlow = this._menuOpen;
+                let diskTemp = false;
+                if (wantSlow) {
+                    const now = GLib.get_monotonic_time();
+                    diskTemp = force || now - this._lastSlowUs >= SLOW_US;
+                }
+                const sample = await sampler.sample({
+                    cpu: this._showCpu || this._menuOpen,
+                    mem: this._showMem || this._menuOpen,
+                    net: this._showNet || this._menuOpen,
+                    slow: wantSlow,
+                    diskTemp,
+                });
+                if (!this._alive(sampler))
+                    return;
+                if (this._showCpu || this._menuOpen)
+                    this._paintCpu(sample.cpu);
+                if (this._showMem || this._menuOpen)
+                    this._paintMem(sample.mem);
+                if (this._showNet || this._menuOpen)
+                    this._paintNet(sample.net);
+                if (this._menuOpen)
+                    this._paintSlow(sample, diskTemp);
+            } while (this._tickQueued && this._alive(sampler));
+        } catch (e) {
+            if (!isCancelled(e))
+                console.error(`Lite Stats: ${e}`);
+        } finally {
+            if (this._sampler === sampler)
+                this._tickBusy = false;
+        }
+    }
+
+    _alive(sampler) {
+        return this._sampler === sampler && this._indicator !== null &&
+            !sampler.cancelled();
     }
 
     _paintCpu(sample) {
@@ -273,18 +349,17 @@ export default class LiteStatsExtension extends Extension {
         this._setText(this._details.tx.value, formatBytesLong(net.tx, 1000));
     }
 
-    _paintSlow(force) {
+    _paintSlow(sample, diskTemp) {
         if (!this._details)
             return;
-        this._setText(this._details.uptime.value, formatUptime(this._sampler.readUptime()));
-        this._setText(this._details.load.value, formatLoad(this._sampler.readLoad()));
+        this._setText(this._details.uptime.value, formatUptime(sample.uptime));
+        this._setText(this._details.load.value, formatLoad(sample.load));
 
-        const now = GLib.get_monotonic_time();
-        if (!force && now - this._lastSlowUs < SLOW_US)
+        if (!diskTemp)
             return;
-        this._lastSlowUs = now;
+        this._lastSlowUs = GLib.get_monotonic_time();
 
-        const disk = this._sampler.readDisk();
+        const disk = sample.disk;
         if (disk) {
             this._setText(this._details.disk.value, formatPair(disk.used, disk.size));
             setBar(this._details.disk.bar, portion(disk.used, disk.size));
@@ -292,7 +367,7 @@ export default class LiteStatsExtension extends Extension {
             this._setText(this._details.disk.value, '—');
             setBar(this._details.disk.bar, 0);
         }
-        this._setText(this._details.temp.value, formatTemp(this._sampler.readTemp()));
+        this._setText(this._details.temp.value, formatTemp(sample.temp));
     }
 
     _ensureMenu() {
@@ -318,19 +393,21 @@ export default class LiteStatsExtension extends Extension {
         this._details.cpu.key.style_class = 'lite-stats-row-key lite-stats-key';
         root.add_child(this._details.cpu.box);
 
-        this._details.coreBox = new St.BoxLayout({
+        this._coreBox = new St.BoxLayout({
             orientation: Clutter.Orientation.VERTICAL,
             style_class: 'lite-stats-cores',
             x_expand: true,
         });
-        this._details.coreScroll = new St.ScrollView({
+        this._details.coreBox = this._coreBox;
+        this._coreScroll = new St.ScrollView({
             overlay_scrollbars: true,
             hscrollbar_policy: St.PolicyType.NEVER,
             vscrollbar_policy: St.PolicyType.NEVER,
-            child: this._details.coreBox,
+            child: this._coreBox,
             visible: false,
         });
-        root.add_child(this._details.coreScroll);
+        this._details.coreScroll = this._coreScroll;
+        root.add_child(this._coreScroll);
 
         this._details.memory = this._row('Memory', true);
         this._details.memory.box.add_style_class_name('lite-stats-gap');
@@ -400,7 +477,7 @@ export default class LiteStatsExtension extends Extension {
         const total = cores.length;
         const rowsNeeded = total > MAX_CORE_ROWS ? MAX_CORE_ROWS : total;
         const rows = this._details.cores;
-        const box = this._details.coreBox;
+        const box = this._coreBox;
 
         while (rows.length > rowsNeeded) {
             const row = rows.pop();
@@ -431,7 +508,7 @@ export default class LiteStatsExtension extends Extension {
                 counted ? sum / counted : null);
         }
 
-        const scroll = this._details.coreScroll;
+        const scroll = this._coreScroll;
         if (scroll.visible !== (rowsNeeded > 0))
             scroll.visible = rowsNeeded > 0;
         const many = rowsNeeded > 8;
@@ -458,6 +535,11 @@ export default class LiteStatsExtension extends Extension {
         if (label.text !== text)
             label.text = text;
     }
+}
+
+function isCancelled(error) {
+    return Boolean(error && typeof error.matches === 'function' &&
+        error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED));
 }
 
 function createBar() {

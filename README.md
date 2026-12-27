@@ -21,7 +21,7 @@ Click the indicator for a menu with:
 
 ## How the numbers are computed
 
-No `top`, `free`, or shell commands. Every reading is a direct file read.
+No `top`, `free`, or shell commands. Every reading is a direct file read. `/proc` and sensor files are loaded with `Gio.File.load_contents_async()` so the shell main loop is not blocked.
 
 | Reading | Source | Meaning |
 | --- | --- | --- |
@@ -38,11 +38,12 @@ The first CPU and network sample is only a baseline, so those two readings appea
 ## Why it stays light
 
 - One `GLib` timeout drives every update. It is removed in `disable()`.
+- File reads are asynchronous and share one `Gio.Cancellable`. Overlapping ticks are skipped, and `disable()` cancels any read still in flight.
 - `Gio.File` objects, the text decoder, and the sample buffers are created once and reused.
 - Label text is written only when the string changed. Bars are resized only when the rounded percent changes.
 - Per-core rows are created when the core count changes, not on every tick. The menu itself is built the first time it opens.
 - Disk and temperature are read about every 10 seconds, and only while the menu is open. Temperature discovery runs once.
-- `disable()` drops the timeout, the idle source, the settings signal, the menu signal, and the panel indicator.
+- `disable()` drops the timeout, the idle source, the settings signal, the menu signal, owned widgets, and the panel indicator.
 
 ## Preferences
 
