@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //
-// Reads /proc and /sys directly. Gio.File.load_contents() is a read() of an
-// existing file object — it does not spawn a process. Files, the text decoder,
-// and the sample buffers are created once and reused on every tick.
+// Reads /proc and /sys directly. Gio.File.load_contents_async() is a read() of
+// an existing file object — it does not spawn a process. Files, the text
+// decoder, and the sample buffers are created once and reused on every tick.
+// Pending reads share one Gio.Cancellable so disable() can drop them.
 
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -21,6 +22,8 @@ import {
     sumIfaces,
 } from './parsers.js';
 
+Gio._promisify(Gio.File.prototype, 'load_contents_async', 'load_contents_finish');
+
 const MIN_DT_US = 250 * 1000;
 const IFACE_CACHE_US = 60 * GLib.USEC_PER_SEC;
 
@@ -36,6 +39,7 @@ const CPU_HWMON_NAMES = {
 export class Sampler {
     constructor() {
         this._decoder = new TextDecoder('utf-8');
+        this._cancellable = new Gio.Cancellable();
         this._statFile = Gio.File.new_for_path('/proc/stat');
         this._memFile = Gio.File.new_for_path('/proc/meminfo');
         this._netFile = Gio.File.new_for_path('/proc/net/dev');
@@ -65,8 +69,62 @@ export class Sampler {
         this._tempMissUs = 0;
     }
 
-    readCpu() {
-        const text = this._read(this._statFile);
+    destroy() {
+        if (!this._cancellable)
+            return;
+        this._cancellable.cancel();
+        this._cancellable = null;
+    }
+
+    cancelled() {
+        return !this._cancellable || this._cancellable.is_cancelled();
+    }
+
+    /**
+     * One refresh of the requested readings. Callers must not overlap samples.
+     * @param {{cpu?: boolean, mem?: boolean, net?: boolean, slow?: boolean, diskTemp?: boolean}} want
+     */
+    async sample(want = {}) {
+        const out = {
+            cpu: null,
+            mem: null,
+            net: null,
+            uptime: null,
+            load: null,
+            disk: null,
+            temp: null,
+        };
+        if (this.cancelled())
+            return out;
+        if (want.cpu)
+            out.cpu = await this.readCpu();
+        if (this.cancelled())
+            return out;
+        if (want.mem)
+            out.mem = await this.readMem();
+        if (this.cancelled())
+            return out;
+        if (want.net)
+            out.net = await this.readNet();
+        if (this.cancelled())
+            return out;
+        if (want.slow) {
+            out.uptime = await this.readUptime();
+            if (this.cancelled())
+                return out;
+            out.load = await this.readLoad();
+            if (this.cancelled())
+                return out;
+            if (want.diskTemp) {
+                out.disk = this.readDisk();
+                out.temp = await this.readTemp();
+            }
+        }
+        return out;
+    }
+
+    async readCpu() {
+        const text = await this._read(this._statFile);
         if (text === null || !parseProcStat(text, this._cpu))
             return this._cpuShown.valid ? this._cpuShown : null;
 
@@ -83,15 +141,15 @@ export class Sampler {
         return this._cpuShown.valid ? this._cpuShown : null;
     }
 
-    readMem() {
-        const text = this._read(this._memFile);
+    async readMem() {
+        const text = await this._read(this._memFile);
         if (text !== null && parseMeminfo(text, this._mem))
             this._mem.valid = true;
         return this._mem.valid ? this._mem : null;
     }
 
-    readNet() {
-        const text = this._read(this._netFile);
+    async readNet() {
+        const text = await this._read(this._netFile);
         if (text === null)
             return this._netUs !== 0 ? this._net : null;
 
@@ -121,14 +179,14 @@ export class Sampler {
         return this._net;
     }
 
-    readUptime() {
-        const text = this._read(this._uptimeFile);
+    async readUptime() {
+        const text = await this._read(this._uptimeFile);
         return text === null ? null : parseUptime(text);
     }
 
-    /** @returns {number[]|null} 1, 5 and 15 minute load averages */
-    readLoad() {
-        const text = this._read(this._loadFile);
+    /** @returns {Promise<number[]|null>} 1, 5 and 15 minute load averages */
+    async readLoad() {
+        const text = await this._read(this._loadFile);
         if (text === null)
             return null;
         const parsed = parseLoadavg(text);
@@ -167,19 +225,19 @@ export class Sampler {
      * Degrees Celsius, or null when no CPU sensor can be read.
      * The hwmon scan happens once; later calls only read the chosen file.
      */
-    readTemp() {
+    async readTemp() {
         const now = GLib.get_monotonic_time();
         if (!this._tempFile) {
             if (now < this._tempMissUs)
                 return null;
-            this._tempFile = this._discoverTemp();
+            this._tempFile = await this._discoverTemp();
             if (!this._tempFile) {
                 this._tempMissUs = now + IFACE_CACHE_US;
                 return null;
             }
         }
 
-        const text = this._read(this._tempFile);
+        const text = await this._read(this._tempFile);
         if (text === null) {
             this._tempFile = null;
             return null;
@@ -203,29 +261,34 @@ export class Sampler {
         return physical;
     }
 
-    _discoverTemp() {
-        return this._discoverHwmon() || this._discoverThermalZone();
+    async _discoverTemp() {
+        return await this._discoverHwmon() || await this._discoverThermalZone();
     }
 
-    _discoverHwmon() {
+    async _discoverHwmon() {
         const root = Gio.File.new_for_path('/sys/class/hwmon');
+        const dirs = [];
+        this._eachChild(root, dir => dirs.push(dir));
         let best = null;
         let bestRank = 100;
-        this._eachChild(root, dir => {
-            const name = this._readTrim(dir.get_child('name'));
+        for (let i = 0; i < dirs.length; i++) {
+            if (this.cancelled())
+                return null;
+            const dir = dirs[i];
+            const name = await this._readTrim(dir.get_child('name'));
             const trusted = CPU_HWMON_NAMES[name] === true;
-            const picked = this._pickHwmonInput(dir, trusted);
+            const picked = await this._pickHwmonInput(dir, trusted);
             if (!picked)
-                return;
+                continue;
             if (picked.rank < bestRank) {
                 bestRank = picked.rank;
                 best = picked.file;
             }
-        });
+        }
         return best;
     }
 
-    _pickHwmonInput(dir, trusted) {
+    async _pickHwmonInput(dir, trusted) {
         let best = null;
         let bestRank = trusted ? 30 : 10;
         for (let n = 1; n <= 8; n++) {
@@ -238,7 +301,7 @@ export class Sampler {
             }
             if (!exists)
                 continue;
-            const label = this._readTrim(dir.get_child(`temp${n}_label`)).toLowerCase();
+            const label = (await this._readTrim(dir.get_child(`temp${n}_label`))).toLowerCase();
             let rank = 50;
             if (label.includes('tdie'))
                 rank = 0;
@@ -258,32 +321,37 @@ export class Sampler {
         return best ? {file: best, rank: bestRank} : null;
     }
 
-    _discoverThermalZone() {
+    async _discoverThermalZone() {
         const root = Gio.File.new_for_path('/sys/class/thermal');
+        const dirs = [];
+        this._eachChild(root, dir => dirs.push(dir));
         let best = null;
         let bestRank = 10;
-        this._eachChild(root, dir => {
+        for (let i = 0; i < dirs.length; i++) {
+            if (this.cancelled())
+                return null;
+            const dir = dirs[i];
             const dirname = dir.get_basename();
             if (!dirname || !dirname.startsWith('thermal_zone'))
-                return;
-            const type = this._readTrim(dir.get_child('type')).toLowerCase();
+                continue;
+            const type = (await this._readTrim(dir.get_child('type'))).toLowerCase();
             let rank = 10;
             if (type.includes('pkg'))
                 rank = 0;
             else if (type.includes('cpu'))
                 rank = 1;
             if (rank >= bestRank)
-                return;
+                continue;
             const file = dir.get_child('temp');
             try {
                 if (!file.query_exists(null))
-                    return;
+                    continue;
             } catch (e) {
-                return;
+                continue;
             }
             bestRank = rank;
             best = file;
-        });
+        }
         return best;
     }
 
@@ -306,19 +374,29 @@ export class Sampler {
         }
     }
 
-    _readTrim(file) {
-        const text = this._read(file);
+    async _readTrim(file) {
+        const text = await this._read(file);
         return text ? text.trim() : '';
     }
 
-    _read(file) {
+    async _read(file) {
+        const cancellable = this._cancellable;
+        if (!file || !cancellable || cancellable.is_cancelled())
+            return null;
         try {
-            const [ok, bytes] = file.load_contents(null);
-            if (!ok || !bytes)
+            const [contents] = await file.load_contents_async(cancellable);
+            if (!contents)
                 return null;
-            return this._decoder.decode(bytes);
+            return this._decoder.decode(contents);
         } catch (e) {
+            if (isCancelled(e))
+                return null;
             return null;
         }
     }
+}
+
+function isCancelled(error) {
+    return Boolean(error && typeof error.matches === 'function' &&
+        error.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED));
 }
